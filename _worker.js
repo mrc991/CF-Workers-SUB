@@ -123,7 +123,8 @@ export default {
 
 			const 订阅链接数组 = [...new Set(urls)].filter(item => item?.trim?.()); // 去重
 			if (订阅链接数组.length > 0) {
-				const 请求订阅响应内容 = await getSUB(订阅链接数组, request, 追加UA, userAgentHeader);
+				const subFetchUA = 订阅格式 == 'singbox' ? 'clash-verge/v2.0.0' : userAgentHeader;
+				const 请求订阅响应内容 = await getSUB(订阅链接数组, request, 追加UA, subFetchUA);
 				console.log(请求订阅响应内容);
 				req_data += 请求订阅响应内容[0].join('\n');
 				订阅转换URL += "|" + 请求订阅响应内容[1];
