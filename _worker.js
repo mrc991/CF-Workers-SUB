@@ -19,6 +19,8 @@ let urls = [];
 let subConverter = "subapi.bigrich.cc"; //在线订阅转换后端，目前使用CM的订阅转换功能。支持自建psub 可自行搭建https://github.com/bulianglin/psub
 let subConfig = "https://raw.githubusercontent.com/mrc991/lc-network-rules/main/clash/Custom_Clash.ini"; //订阅配置文件
 //let subConfig = "https://testingcf.jsdelivr.net/gh/mrc991/lc-network-rules@main/clash/Custom_Clash.ini"; //订阅配置文件
+let singboxTemplateUrl = "https://raw.githubusercontent.com/mrc991/lc-network-rules/main/singbox/ios_singbox_template.json";
+let singboxFiltersUrl = "https://raw.githubusercontent.com/mrc991/lc-network-rules/main/singbox/group_filters.json";
 let subProtocol = 'https';
 
 export default {
@@ -94,7 +96,7 @@ export default {
 			const isSubConverterRequest = request.headers.get('subconverter-request') || request.headers.get('subconverter-version') || userAgent.includes('subconverter');
 			let 订阅格式 = 'base64';
 			if (!(userAgent.includes('null') || isSubConverterRequest || userAgent.includes('nekobox') || userAgent.includes(('CF-Workers-SUB').toLowerCase()))) {
-				if (userAgent.includes('sing-box') || userAgent.includes('singbox') || url.searchParams.has('sb') || url.searchParams.has('singbox')) {
+				if (userAgent.includes('sing-box') || userAgent.includes('singbox') || userAgent.includes('sfi/') || userAgent.includes('sfa/') || userAgent.includes('sfm/') || url.searchParams.has('sb') || url.searchParams.has('singbox')) {
 					订阅格式 = 'singbox';
 				} else if (userAgent.includes('surge') || url.searchParams.has('surge')) {
 					订阅格式 = 'surge';
@@ -114,8 +116,7 @@ export default {
 
 			let 追加UA = 'v2rayn';
 			if (url.searchParams.has('b64') || url.searchParams.has('base64')) 订阅格式 = 'base64';
-			else if (url.searchParams.has('clash')) 追加UA = 'clash';
-			else if (url.searchParams.has('singbox')) 追加UA = 'singbox';
+			else if (url.searchParams.has('clash') || 订阅格式 == 'singbox') 追加UA = 'clash';
 			else if (url.searchParams.has('surge')) 追加UA = 'surge';
 			else if (url.searchParams.has('quanx')) 追加UA = 'Quantumult%20X';
 			else if (url.searchParams.has('loon')) 追加UA = 'Loon';
@@ -193,7 +194,35 @@ export default {
 			} else if (订阅格式 == 'clash') {
 				subConverterUrl = `${subProtocol}://${subConverter}/sub?target=clash&url=${encodeURIComponent(订阅转换URL)}&insert=false&config=${encodeURIComponent(subConfig)}&emoji=true&list=false&tfo=false&scv=true&fdn=false&sort=false&new_name=true`;
 			} else if (订阅格式 == 'singbox') {
-				subConverterUrl = `${subProtocol}://${subConverter}/sub?target=singbox&url=${encodeURIComponent(订阅转换URL)}&insert=false&config=${encodeURIComponent(subConfig)}&emoji=true&list=false&tfo=false&scv=true&fdn=false&sort=false&new_name=true`;
+				const sbTemplate = env.SINGBOX_TEMPLATE || singboxTemplateUrl;
+				const sbFilters = env.SINGBOX_FILTERS || singboxFiltersUrl;
+				const clashListUrl = `${subProtocol}://${subConverter}/sub?target=clash&url=${encodeURIComponent(订阅转换URL)}&insert=false&emoji=true&list=true&tfo=false&scv=true&fdn=false&sort=false&new_name=true`;
+				try {
+					const [nodesRes, tplRes, fltRes] = await Promise.all([
+						fetch(clashListUrl, { headers: { 'User-Agent': 'clash-verge/v2.0.0' } }),
+						fetch(sbTemplate, { cf: { cacheTtl: 300, cacheEverything: true } }),
+						fetch(sbFilters, { cf: { cacheTtl: 300, cacheEverything: true } }),
+					]);
+					if (!nodesRes.ok || !tplRes.ok || !fltRes.ok) {
+						throw new Error(`upstream status nodes=${nodesRes.status} tpl=${tplRes.status} flt=${fltRes.status}`);
+					}
+					const [nodesYaml, templateObj, filtersObj] = await Promise.all([
+						nodesRes.text(),
+						tplRes.json(),
+						fltRes.json(),
+					]);
+					const clashProxies = parseClashProxiesYaml(nodesYaml);
+					const singboxConfig = buildSingboxConfig(clashProxies, templateObj, filtersObj, url.searchParams);
+					const jsonHeaders = {
+						...responseHeaders,
+						"content-type": "application/json; charset=utf-8",
+					};
+					if (!userAgent.includes('mozilla')) jsonHeaders["Content-Disposition"] = `attachment; filename*=utf-8''${encodeURIComponent(FileName + '.json')}`;
+					return new Response(JSON.stringify(singboxConfig, null, 2) + '\n', { headers: jsonHeaders });
+				} catch (error) {
+					console.error('sing-box 1.12+ 模板合成失败，回落 subconverter:', error);
+					subConverterUrl = `${subProtocol}://${subConverter}/sub?target=singbox&url=${encodeURIComponent(订阅转换URL)}&insert=false&config=${encodeURIComponent(subConfig)}&emoji=true&list=false&tfo=false&scv=true&fdn=false&sort=false&new_name=true`;
+				}
 			} else if (订阅格式 == 'surge') {
 				subConverterUrl = `${subProtocol}://${subConverter}/sub?target=surge&ver=4&url=${encodeURIComponent(订阅转换URL)}&insert=false&config=${encodeURIComponent(subConfig)}&emoji=true&list=false&tfo=false&scv=true&fdn=false&sort=false&new_name=true`;
 			} else if (订阅格式 == 'quanx') {
@@ -826,6 +855,417 @@ async function KV(request, env, txt = 'ADD.txt', guest) {
 		});
 	}
 
+}
+
+// ================= sing-box 1.12–1.14 动态合成（与 mrc991/lc-network-rules 模板配套） =================
+
+function parseYamlFlowScalar(raw) {
+	const s = raw.trim();
+	if (s === '' || s === 'null' || s === '~') return null;
+	if (s === 'true') return true;
+	if (s === 'false') return false;
+	if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+		if (s.startsWith('"')) {
+			try { return JSON.parse(s); } catch (_) { return s.slice(1, -1); }
+		}
+		return s.slice(1, -1).replace(/''/g, "'");
+	}
+	if (/^-?\d+$/.test(s)) {
+		const n = Number(s);
+		if (Number.isSafeInteger(n)) return n;
+	}
+	return s;
+}
+
+function splitYamlFlowTopLevel(content, sep) {
+	const parts = [];
+	let cur = '';
+	let depthBrace = 0;
+	let depthBracket = 0;
+	let quote = null;
+	for (let i = 0; i < content.length; i++) {
+		const ch = content[i];
+		if (quote) {
+			cur += ch;
+			if (quote === '"' && ch === '\\' && i + 1 < content.length) {
+				cur += content[++i];
+			} else if (quote === "'" && ch === "'" && content[i + 1] === "'") {
+				cur += content[++i];
+			} else if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			cur += ch;
+		} else if (ch === '{') {
+			depthBrace++;
+			cur += ch;
+		} else if (ch === '}') {
+			depthBrace--;
+			cur += ch;
+		} else if (ch === '[') {
+			depthBracket++;
+			cur += ch;
+		} else if (ch === ']') {
+			depthBracket--;
+			cur += ch;
+		} else if (ch === sep && depthBrace === 0 && depthBracket === 0) {
+			parts.push(cur);
+			cur = '';
+		} else {
+			cur += ch;
+		}
+	}
+	if (cur.trim() !== '') parts.push(cur);
+	return parts;
+}
+
+function parseYamlFlowValue(raw) {
+	const s = raw.trim();
+	if (s.startsWith('{') && s.endsWith('}')) {
+		return parseYamlFlowMapping(s);
+	}
+	if (s.startsWith('[') && s.endsWith(']')) {
+		const inner = s.slice(1, -1).trim();
+		if (!inner) return [];
+		return splitYamlFlowTopLevel(inner, ',').map(parseYamlFlowValue);
+	}
+	return parseYamlFlowScalar(s);
+}
+
+function parseYamlFlowMapping(str) {
+	const inner = str.trim().slice(1, -1);
+	const obj = {};
+	for (const entry of splitYamlFlowTopLevel(inner, ',')) {
+		const trimmed = entry.trim();
+		if (!trimmed) continue;
+		let colonIdx = -1;
+		let quote = null;
+		let depth = 0;
+		for (let i = 0; i < trimmed.length; i++) {
+			const ch = trimmed[i];
+			if (quote) {
+				if (quote === '"' && ch === '\\' && i + 1 < trimmed.length) { i++; continue; }
+				if (quote === "'" && ch === "'" && trimmed[i + 1] === "'") { i++; continue; }
+				if (ch === quote) quote = null;
+				continue;
+			}
+			if (ch === '"' || ch === "'") quote = ch;
+			else if (ch === '{' || ch === '[') depth++;
+			else if (ch === '}' || ch === ']') depth--;
+			else if (ch === ':' && depth === 0 && (i + 1 === trimmed.length || trimmed[i + 1] === ' ' || trimmed[i + 1] === '\t')) {
+				colonIdx = i;
+				break;
+			}
+		}
+		if (colonIdx === -1) continue;
+		const key = String(parseYamlFlowScalar(trimmed.slice(0, colonIdx)));
+		const val = parseYamlFlowValue(trimmed.slice(colonIdx + 1));
+		obj[key] = val;
+	}
+	return obj;
+}
+
+function parseClashProxiesYaml(yamlText) {
+	const proxies = [];
+	const lines = yamlText.split(/\r?\n/);
+	let inProxies = false;
+	for (const rawLine of lines) {
+		if (/^proxies:\s*$/.test(rawLine.trim())) {
+			inProxies = true;
+			continue;
+		}
+		if (!inProxies) continue;
+		if (rawLine.length > 0 && !rawLine.startsWith(' ') && !rawLine.startsWith('\t') && !rawLine.startsWith('-')) {
+			break;
+		}
+		const trimmed = rawLine.trim();
+		if (trimmed.startsWith('- {') && trimmed.endsWith('}')) {
+			try {
+				proxies.push(parseYamlFlowMapping(trimmed.slice(2)));
+			} catch (_) {
+				// 跳过格式异常的单行节点
+			}
+		}
+	}
+	return proxies;
+}
+
+function buildSingboxTransport(p) {
+	const net = String(p.network || '').toLowerCase();
+	if (net === 'ws') {
+		const opts = p['ws-opts'] || {};
+		const t = { type: 'ws' };
+		if (opts.path) t.path = String(opts.path);
+		const headers = {};
+		if (opts.headers && typeof opts.headers === 'object') {
+			for (const [k, v] of Object.entries(opts.headers)) headers[String(k)] = String(v);
+		}
+		if (!Object.keys(headers).some(k => k.toLowerCase() === 'host') && p.host) {
+			headers.Host = String(p.host);
+		}
+		if (Object.keys(headers).length > 0) t.headers = headers;
+		if (opts['max-early-data']) t.max_early_data = Number(opts['max-early-data']);
+		if (opts['early-data-header-name']) t.early_data_header_name = String(opts['early-data-header-name']);
+		return t;
+	}
+	if (net === 'grpc') {
+		const opts = p['grpc-opts'] || {};
+		const t = { type: 'grpc' };
+		if (opts['grpc-service-name']) t.service_name = String(opts['grpc-service-name']);
+		return t;
+	}
+	if (net === 'httpupgrade') {
+		const opts = p['ws-opts'] || p['httpupgrade-opts'] || {};
+		const t = { type: 'httpupgrade' };
+		if (opts.path) t.path = String(opts.path);
+		const headers = opts.headers || {};
+		const host = headers.Host || headers.host || p.host;
+		if (host) t.host = String(host);
+		return t;
+	}
+	return null;
+}
+
+function buildSingboxTls(p, forceTls = false) {
+	const realityOpts = p['reality-opts'];
+	const enabled = forceTls || Boolean(p.tls) || Boolean(realityOpts);
+	if (!enabled) return null;
+	const tls = { enabled: true };
+	const sni = p.servername || p.sni || p.server;
+	if (sni) tls.server_name = String(sni);
+	if (p['skip-cert-verify']) tls.insecure = true;
+	if (Array.isArray(p.alpn) && p.alpn.length > 0) tls.alpn = p.alpn.map(String);
+	const fp = p['client-fingerprint'];
+	if (fp) {
+		tls.utls = { enabled: true, fingerprint: String(fp) };
+	} else if (realityOpts) {
+		tls.utls = { enabled: true, fingerprint: 'chrome' };
+	}
+	if (realityOpts && typeof realityOpts === 'object') {
+		const reality = { enabled: true };
+		if (realityOpts['public-key']) reality.public_key = String(realityOpts['public-key']);
+		if (realityOpts['short-id'] !== undefined && realityOpts['short-id'] !== null) {
+			reality.short_id = String(realityOpts['short-id']);
+		}
+		tls.reality = reality;
+	}
+	return tls;
+}
+
+function parseHy2Ports(portsVal) {
+	const out = [];
+	for (const part of String(portsVal).split(',')) {
+		const s = part.trim();
+		if (!s) continue;
+		if (s.includes('-')) {
+			const [a, b] = s.split('-', 2);
+			out.push(`${a.trim()}:${b.trim()}`);
+		} else if (s.includes(':')) {
+			out.push(s);
+		} else {
+			out.push(`${s}:${s}`);
+		}
+	}
+	return out;
+}
+
+function convertClashProxyToSingbox(p) {
+	const ptype = String(p.type || '').toLowerCase();
+	const tag = String(p.name || '').trim();
+	const server = String(p.server || '').trim();
+	const port = p.port ? Number(p.port) : 0;
+	if (!tag || !server) return null;
+
+	if (ptype === 'vless') {
+		if (!port || !p.uuid) return null;
+		const out = { type: 'vless', tag, server, server_port: port, uuid: String(p.uuid) };
+		let flow = String(p.flow || '').trim();
+		if (flow) {
+			if (flow === 'xtls-rprx-vision-udp443') flow = 'xtls-rprx-vision';
+			out.flow = flow;
+		}
+		const tls = buildSingboxTls(p);
+		if (tls) out.tls = tls;
+		const transport = buildSingboxTransport(p);
+		if (transport) out.transport = transport;
+		return out;
+	}
+	if (ptype === 'vmess') {
+		if (!port || !p.uuid) return null;
+		const out = {
+			type: 'vmess',
+			tag,
+			server,
+			server_port: port,
+			uuid: String(p.uuid),
+			security: String(p.cipher || 'auto'),
+			alter_id: Number(p.alterId || 0),
+		};
+		const tls = buildSingboxTls(p);
+		if (tls) out.tls = tls;
+		const transport = buildSingboxTransport(p);
+		if (transport) out.transport = transport;
+		return out;
+	}
+	if (ptype === 'hysteria2') {
+		if (!p.password) return null;
+		const out = { type: 'hysteria2', tag, server, password: String(p.password) };
+		if (p.ports) {
+			const sp = parseHy2Ports(p.ports);
+			if (sp.length > 0) out.server_ports = sp;
+			else if (port) out.server_port = port;
+		} else if (port) {
+			out.server_port = port;
+		} else {
+			return null;
+		}
+		if (p.obfs) {
+			out.obfs = { type: String(p.obfs), password: String(p['obfs-password'] || '') };
+		}
+		const tls = buildSingboxTls(p, true);
+		if (tls) out.tls = tls;
+		return out;
+	}
+	if (ptype === 'trojan') {
+		if (!port || !p.password) return null;
+		const out = { type: 'trojan', tag, server, server_port: port, password: String(p.password) };
+		const tls = buildSingboxTls(p, true);
+		if (tls) out.tls = tls;
+		const transport = buildSingboxTransport(p);
+		if (transport) out.transport = transport;
+		return out;
+	}
+	if (ptype === 'ss') {
+		if (!port || !p.cipher || !p.password) return null;
+		return {
+			type: 'shadowsocks',
+			tag,
+			server,
+			server_port: port,
+			method: String(p.cipher),
+			password: String(p.password),
+		};
+	}
+	if (ptype === 'tuic') {
+		if (!port || !p.uuid) return null;
+		const out = {
+			type: 'tuic',
+			tag,
+			server,
+			server_port: port,
+			uuid: String(p.uuid),
+			password: String(p.password || ''),
+			congestion_control: String(p['congestion-controller'] || 'bbr'),
+		};
+		const tls = buildSingboxTls(p, true);
+		if (tls) out.tls = tls;
+		return out;
+	}
+	if (ptype === 'anytls') {
+		if (!port || !p.password) return null;
+		const out = { type: 'anytls', tag, server, server_port: port, password: String(p.password) };
+		const tls = buildSingboxTls(p, true);
+		if (tls) out.tls = tls;
+		return out;
+	}
+	return null;
+}
+
+function buildSingboxConfig(clashProxies, templateObj, filtersObj, searchParams) {
+	const cfg = JSON.parse(JSON.stringify(templateObj));
+	const placeholderTag = filtersObj.placeholder_tag || '__NODE_PLACEHOLDER__';
+	const fallbackTag = filtersObj.fallback_outbound || '🚀 手动选择';
+
+	const nodes = [];
+	const seen = new Set();
+	for (const p of clashProxies) {
+		const conv = convertClashProxyToSingbox(p);
+		if (!conv) continue;
+		let tag = conv.tag;
+		if (seen.has(tag)) {
+			let idx = 2;
+			while (seen.has(`${tag} (${idx})`)) idx++;
+			tag = `${tag} (${idx})`;
+			conv.tag = tag;
+		}
+		seen.add(tag);
+		nodes.push(conv);
+	}
+	if (nodes.length === 0) {
+		throw new Error('no valid proxies converted for sing-box');
+	}
+	const allNodeTags = nodes.map(n => n.tag);
+
+	// 计算各地区与自建节点列表
+	const matched = {};
+	for (const [gname, pattern] of Object.entries(filtersObj.regex_groups || {})) {
+		const rx = new RegExp(pattern);
+		matched[gname] = allNodeTags.filter(t => rx.test(t));
+	}
+	const regionUnion = new Set();
+	for (const rg of (filtersObj.region_union_groups || [])) {
+		for (const t of (matched[rg] || [])) regionUnion.add(t);
+	}
+	const otherNodes = allNodeTags.filter(t => !regionUnion.has(t));
+
+	const allNodeGroupSet = new Set(filtersObj.all_node_groups || []);
+	const otherGroupName = filtersObj.other_region_group || '🌐 其他地区';
+
+	// 替换策略组中的占位节点并注入真实节点
+	const newOutbounds = [];
+	for (const o of (cfg.outbounds || [])) {
+		if (o.tag === placeholderTag) continue;
+		if (Array.isArray(o.outbounds) && o.outbounds.includes(placeholderTag)) {
+			let targetList = [];
+			if (allNodeGroupSet.has(o.tag)) {
+				targetList = allNodeTags;
+			} else if (o.tag === otherGroupName) {
+				targetList = otherNodes.length > 0 ? otherNodes : [fallbackTag];
+			} else if (Object.prototype.hasOwnProperty.call(matched, o.tag)) {
+				targetList = matched[o.tag].length > 0 ? matched[o.tag] : [fallbackTag];
+			} else {
+				targetList = allNodeTags;
+			}
+			o.outbounds = targetList;
+			if (o.type === 'selector') {
+				o.default = targetList[0];
+			}
+		}
+		newOutbounds.push(o);
+	}
+
+	// 将真实节点插入到 direct 之前
+	const directIdx = newOutbounds.findIndex(o => o.tag === 'direct');
+	if (directIdx >= 0) {
+		newOutbounds.splice(directIdx, 0, ...nodes);
+	} else {
+		newOutbounds.push(...nodes);
+	}
+	cfg.outbounds = newOutbounds;
+
+	// 可选 URL 参数定制 Tailscale（&ts_name=ipad-singbox 或 &ts=0 关闭 Tailscale）
+	if (searchParams) {
+		const tsName = searchParams.get('ts_name');
+		if (tsName && Array.isArray(cfg.endpoints)) {
+			for (const ep of cfg.endpoints) {
+				if (ep.type === 'tailscale') ep.hostname = tsName;
+			}
+		}
+		if (searchParams.get('ts') === '0') {
+			delete cfg.endpoints;
+			cfg.dns.servers = (cfg.dns.servers || []).filter(s => s.tag !== 'dns_ts');
+			cfg.dns.rules = (cfg.dns.rules || []).filter(r => r.server !== 'dns_ts');
+			cfg.outbounds = cfg.outbounds.filter(o => o.tag !== '🔗 Tailscale 内网');
+			cfg.route.rules = (cfg.route.rules || []).filter(
+				r => r.outbound !== 'ts-ep' && r.outbound !== '🔗 Tailscale 内网'
+			);
+		}
+	}
+
+	return cfg;
 }
 
 
